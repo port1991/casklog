@@ -1,0 +1,246 @@
+namespace casklog
+
+/// File header: 8 magic bytes.
+pub const MAGIC: str = "CSKLOG01"
+pub const HEADER_LEN: u64 = 8
+/// Record header: crc32 (4) + kind (1) + key_len (4) + value_len (4).
+pub const REC_HEADER: u64 = 13
+pub const KIND_PUT: u8 = 1
+pub const KIND_DEL: u8 = 2
+pub const MAX_KEY: u64 = 65535
+pub const MAX_VALUE: u64 = 1073741824
+
+pub struct DbError {
+    pub msg: str
+}
+
+@derive(Copy)
+pub struct Entry {
+    pub off: u64
+    pub val_off: u64
+    pub val_len: u64
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub keys: u64
+    pub records: u64
+    pub stale_records: u64
+    pub file_bytes: u64
+    pub live_bytes: u64
+    pub truncated_bytes: u64
+}
+
+@derive(Copy)
+pub struct CompactReport {
+    pub before_bytes: u64
+    pub after_bytes: u64
+    pub removed_records: u64
+}
+
+pub struct Db {
+    pub fd: std.os.Fd
+    pub path: str
+    pub index: Map<str, Entry>
+    pub end: u64
+    pub records: u64
+    pub truncated_bytes: u64
+    pub sync: bool
+}
+
+priv fn io_err(what: str, path: str) -> DbError {
+    DbError { msg: "${what} '${path}'" }
+}
+
+priv fn read_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32()) | (b[at + 1].to_u32()) << 8u32 | (b[at + 2].to_u32()) << 16u32 | (b[at + 3].to_u32()) << 24u32
+}
+
+/// Encodes one record.
+pub fn encode_record(kind: u8, key: str, value: str) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(REC_HEADER + key.len() + value.len())
+    body.push_byte(kind)
+    body.push_u32_le(key.len().to_u32())
+    body.push_u32_le(value.len().to_u32())
+    body.push_str(key)
+    body.push_str(value)
+    let crc = std.hash.crc32(body.view_range(0, body.len()))
+    let out = std.bytes.Bytes.with_capacity(REC_HEADER + key.len() + value.len())
+    out.push_u32_le(crc)
+    out.push_bytes(body.view_range(0, body.len()))
+    out
+}
+
+pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { DbError, std.sys.IoError } {
+    let fd = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch { std.sys.IoError { .. } => { fail io_err("cannot open", path) } }
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch { std.sys.IoError { .. } => {
+        std.sys.Fs.close_quiet(fd)
+        fail DbError { msg: "cannot lock '${path}' (is another casklog process using it?)" }
+    } }
+    let db = Db { fd: fd, path: path.clone(), index: Map.new(), end: HEADER_LEN, records: 0, truncated_bytes: 0, sync: true }
+    errdefer std.sys.Fs.close_quiet(db.fd)
+    let size = std.sys.Fs.size(db.fd)?
+    if size == 0 {
+        std.sys.Fs.write_all(db.fd, MAGIC)?
+        std.sys.Fs.sync(db.fd, .Stable)?
+        return db
+    }
+    let data = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+    let head_ok = size >= HEADER_LEN && (try { data.to_str_range(0, HEADER_LEN)? == MAGIC } catch { std.Malformed { .. } => false })
+    if !head_ok {
+        let partial = size < HEADER_LEN && (try { MAGIC.starts_with(data.to_str_range(0, size)?) } catch { std.Malformed { .. } => false })
+        if partial {
+            // A crash while creating the file left a partial header and no records.
+            std.sys.Fs.truncate(db.fd, 0)?
+            std.sys.Fs.write_all(db.fd, MAGIC)?
+            db.truncated_bytes = size
+            return db
+        }
+        fail DbError { msg: "'${path}' is not a casklog database (bad header)" }
+    }
+    let good = scan(data, mut db.index)
+    db.records = good.records
+    db.end = good.end
+    if good.end < size {
+        db.truncated_bytes = size - good.end
+        std.sys.Fs.truncate(db.fd, good.end)?
+        std.sys.Fs.sync(db.fd, .Stable)?
+    }
+    db
+}
+
+@derive(Copy)
+pub struct ScanResult {
+    pub end: u64
+    pub records: u64
+}
+
+/// Walks records from the header and rebuilds the index. Stops at the first
+/// incomplete or corrupt record; returns the offset just past the last good record.
+pub fn scan(data: std.bytes.Bytes, mut index: Map<str, Entry>) -> ScanResult {
+    let size = data.len()
+    let pos = HEADER_LEN
+    let records: u64 = 0
+    while pos < size {
+        if size - pos < REC_HEADER { break }
+        let crc = read_u32(data.view_range(pos, pos + 4), 0)
+        let kind = data.byte(pos + 4)
+        let klen = read_u32(data.view_range(pos + 5, pos + 9), 0).to_u64()
+        let vlen = read_u32(data.view_range(pos + 9, pos + 13), 0).to_u64()
+        if kind != KIND_PUT && kind != KIND_DEL { break }
+        if klen == 0 || klen > MAX_KEY || vlen > MAX_VALUE { break }
+        let total = REC_HEADER + klen + vlen
+        if size - pos < total { break }
+        if std.hash.crc32(data.view_range(pos + 4, pos + total)) != crc { break }
+        let key = match try { data.to_str_range(pos + REC_HEADER, pos + REC_HEADER + klen)? } { .Ok(k) => k, .Err(_) => break }
+        if kind == KIND_PUT {
+            index.insert(key, Entry { off: pos, val_off: pos + REC_HEADER + klen, val_len: vlen })
+        } else {
+            let _ = index.remove(key)
+        }
+        records += 1
+        pos += total
+    }
+    ScanResult { end: pos, records: records }
+}
+
+pub fn Db.close(move db: Db) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(db.fd)
+}
+
+priv fn Db.append(mut db: Db, kind: u8, key: str, value: str) -> u64 needs { std.sys.Fs } fails { DbError, std.sys.IoError } {
+    if key.len() == 0 { fail DbError { msg: "key must not be empty" } }
+    if key.len() > MAX_KEY { fail DbError { msg: "key is longer than ${MAX_KEY} bytes" } }
+    if value.len() > MAX_VALUE { fail DbError { msg: "value is too large" } }
+    let rec = encode_record(kind, key, value)
+    let at = db.end
+    let _ = std.sys.Fs.write_at(db.fd, at, rec.view_range(0, rec.len()))?
+    if db.sync { std.sys.Fs.sync(db.fd, .Stable)? }
+    db.end = at + rec.len()
+    db.records += 1
+    at
+}
+
+pub fn Db.put(mut db: Db, key: str, value: str) -> () needs { std.sys.Fs } fails { DbError, std.sys.IoError } {
+    let at = db.append(KIND_PUT, key, value)?
+    db.index.insert(key.clone(), Entry { off: at, val_off: at + REC_HEADER + key.len(), val_len: value.len() })
+}
+
+/// Appends a tombstone. Returns false when the key was not present.
+pub fn Db.delete(mut db: Db, key: str) -> bool needs { std.sys.Fs } fails { DbError, std.sys.IoError } {
+    if !db.index.contains_str(key) { return false }
+    let _ = db.append(KIND_DEL, key, "")?
+    let _ = db.index.remove(key.clone())
+    true
+}
+
+pub fn Db.get(db: Db, key: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match db.index.lookup_str(key) {
+        .None => .None,
+        .Some(e) => {
+            let bytes = std.sys.Fs.read_exact_at(db.fd, e.val_off, e.val_len)?
+            match try { bytes.into_str()? } {
+                .Ok(s) => .Some(s),
+                .Err(_) => .Some(std.sys.Fs.read_exact_at(db.fd, e.val_off, e.val_len)?.into_str_lossy()),
+            }
+        },
+    }
+}
+
+pub fn Db.contains(db: Db, key: str) -> bool {
+    db.index.contains_str(key)
+}
+
+/// Live keys starting with prefix, sorted by byte order.
+pub fn Db.keys(db: Db, prefix: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for k in db.index.keys() {
+        if k.starts_with(prefix) { out.push(k.clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub fn Db.stats(db: Db) -> Stats {
+    let live = HEADER_LEN
+    for e in db.index.values() {
+        let klen = e.val_off - e.off - REC_HEADER
+        live += REC_HEADER + klen + e.val_len
+    }
+    Stats { keys: db.index.len(), records: db.records, stale_records: db.records - db.index.len(), file_bytes: db.end, live_bytes: live, truncated_bytes: db.truncated_bytes }
+}
+
+/// Rewrites the log with only the newest record of each live key, sorted by key.
+/// Writes a temporary file, syncs it and renames it over the database, so a crash
+/// during compaction leaves either the old or the new file intact.
+pub fn Db.compact(mut db: Db) -> CompactReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = db.end
+    let keys = db.keys("")
+    let tmp = "${db.path}.compact"
+    let out = std.bytes.Bytes.new()
+    out.push_str(MAGIC)
+    for k in keys {
+        match db.get(k)? {
+            .Some(v) => { let r = encode_record(KIND_PUT, k, v); out.push_bytes(r.view_range(0, r.len())) },
+            .None => {},
+        }
+    }
+    let tfd = std.sys.Fs.open(tmp, .ReadWriteCreateTrunc)?
+    let wrote = try { std.sys.Fs.write_all(tfd, out.view_range(0, out.len()))? } catch { e => { std.sys.Fs.close_quiet(tfd); fail e } }
+    let _ = wrote
+    try { std.sys.Fs.sync(tfd, .Stable)? } catch { e => { std.sys.Fs.close_quiet(tfd); fail e } }
+    std.sys.Fs.close_quiet(tfd)
+    std.sys.Fs.rename(tmp, db.path)?
+    // Reopen so this handle refers to the compacted file.
+    let nfd = std.sys.Fs.open(db.path, .ReadWrite)?
+    try { std.sys.Fs.lock(nfd, .ExclusiveNonBlocking)? } catch { e => { std.sys.Fs.close_quiet(nfd); fail e } }
+    let old = std.mem.replace(mut db.fd, nfd)
+    std.sys.Fs.close_quiet(old)
+    db.index.clear()
+    let data = std.bytes.Bytes.from_vec(std.sys.Fs.read(db.path)?)
+    let s = scan(data, mut db.index)
+    db.end = s.end
+    let removed = db.records - s.records
+    db.records = s.records
+    CompactReport { before_bytes: before, after_bytes: db.end, removed_records: removed }
+}

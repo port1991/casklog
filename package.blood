@@ -1,0 +1,6 @@
+Package {
+    name: "casklog"
+    version: "0.1.0"
+    entry: "casklog.main"
+    deps: []
+}

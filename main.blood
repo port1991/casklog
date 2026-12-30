@@ -1,0 +1,261 @@
+namespace casklog
+
+pub const VERSION: str = "casklog 0.1.0"
+
+pub const USAGE: str = "usage: casklog [OPTIONS] DB COMMAND [ARGS...]
+
+An embedded key-value database: an append-only log with per-record checksums.
+
+Commands:
+  put KEY VALUE        store VALUE under KEY (use '-' as VALUE to read it from standard input)
+  get KEY              print the value; exit 1 if KEY is missing
+  delete KEY           delete KEY; exit 1 if KEY is missing
+  exists KEY           exit 0 if KEY exists, 1 if not
+  list [PREFIX]        print live keys, sorted, optionally filtered by PREFIX
+  scan [PREFIX]        print live keys and values as KEY<TAB>VALUE
+  compact              rewrite the log, dropping overwritten and deleted records
+  stats                show key count, record count, file size and live size
+  export [FILE]        write all pairs as JSON Lines (default: standard output)
+  import [FILE]        read JSON Lines {\"key\":...,\"value\":...} and store them (default: standard input)
+  verify               check every record's checksum and report the result
+  bench [N]            time N puts, N overwrites, N gets and N random gets (default 100000)
+
+Options:
+      --no-sync        do not fsync after each write (faster, less durable)
+  -h, --help           show this help
+  -V, --version        show version
+
+Exit codes: 0 ok, 1 missing key or failed verification, 2 usage, I/O or data error.
+"
+
+priv fn pad8(i: u64) -> str {
+    let s = "$i"
+    let o = ""
+    let k = s.len()
+    while k < 8 { o = "${o}0"; k += 1 }
+    "${o}${s}"
+}
+
+priv fn ms(ns: u64) -> str {
+    let whole = ns / 1000000
+    let frac = (ns % 1000000) / 1000
+    if frac < 10 { "$whole.00$frac" } else if frac < 100 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+priv fn rate(n: u64, ns: u64) -> str {
+    let per_sec = if ns == 0 { 0 } else { n * 1000000000 / ns }
+    "${ms(ns)} ms, ${per_sec} ops/s"
+}
+
+priv fn check_found(found: u64, n: u64) needs { std.sys.Stdio } {
+    if found != 2 * n { std.sys.Stdio.eprintln("casklog: bench: missing keys") }
+}
+
+priv fn out(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn json_line(key: str, value: str) -> str {
+    let k = (std.json.Value.Str { value: key.clone() }).encode()
+    let v = (std.json.Value.Str { value: value.clone() }).encode()
+    "{\"key\":${k},\"value\":${v}}\n"
+}
+
+priv fn read_text(file: Option<str>) -> str needs { std.sys.Stdio, std.sys.Fs } fails { DbError } {
+    match file {
+        .None => {
+            let b = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => { fail DbError { msg: "cannot read standard input" } } }
+            try { b.into_str()? } catch { std.Malformed { .. } => { fail DbError { msg: "standard input is not valid UTF-8" } } }
+        },
+        .Some(name) => {
+            try { std.sys.Fs.read_text(name)? } catch { _ => { fail DbError { msg: "cannot read '${name}' as UTF-8 text" } } }
+        },
+    }
+}
+
+priv fn out_bytes(b: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(b.view_range(0, b.len()))?; true } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("casklog: cannot write to standard output")
+        false
+    } }
+}
+
+priv fn need(args: Vec<str>, n: u64, usage: str) -> () fails { DbError } {
+    if args.len() != n { fail DbError { msg: "usage: casklog DB ${usage}" } }
+}
+
+pub fn run(all_args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let args = Vec.new<str>()
+    let sync = true
+    for a in all_args {
+        if a == "-h" || a == "--help" { out(USAGE); return 0 }
+        if a == "-V" || a == "--version" { out("${VERSION}\n"); return 0 }
+        if a == "--no-sync" { sync = false } else { args.push(a.clone()) }
+    }
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("casklog: expected DB and COMMAND\nTry 'casklog --help'.")
+        return 2
+    }
+    let path = args[0].clone()
+    let cmd = args[1].clone()
+    let rest = Vec.new<str>()
+    let i = 2
+    while i < args.len() { rest.push(args[i].clone()); i += 1 }
+
+    let db = try { Db.open(path)? } catch {
+        DbError { msg } => { std.sys.Stdio.eprintln("casklog: ${msg}"); return 2 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("casklog: I/O error opening '${path}'"); return 2 },
+    }
+    defer Db.close(db)
+    db.sync = sync
+    if db.truncated_bytes > 0 {
+        std.sys.Stdio.eprintln("casklog: warning: dropped ${db.truncated_bytes} bytes of torn or corrupt tail while opening '${path}'")
+    }
+    let code = try { dispatch(mut db, cmd, rest)? } catch {
+        DbError { msg } => { std.sys.Stdio.eprintln("casklog: ${msg}"); 2 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("casklog: I/O error on '${path}'"); 2 },
+    }
+    code
+}
+
+priv fn dispatch(mut db: Db, cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DbError, std.sys.IoError } {
+    if cmd == "put" {
+        need(rest, 2, "put KEY VALUE")?
+        let value = if rest[1] == "-" { read_text(.None)? } else { rest[1].clone() }
+        db.put(rest[0], value)?
+        return 0
+    }
+    if cmd == "get" {
+        need(rest, 1, "get KEY")?
+        match db.get(rest[0])? {
+            .Some(v) => { out("${v}\n"); return 0 },
+            .None => { return 1 },
+        }
+    }
+    if cmd == "delete" || cmd == "del" {
+        need(rest, 1, "delete KEY")?
+        if db.delete(rest[0])? { return 0 }
+        return 1
+    }
+    if cmd == "exists" {
+        need(rest, 1, "exists KEY")?
+        if db.contains(rest[0]) { return 0 }
+        return 1
+    }
+    if cmd == "list" || cmd == "scan" {
+        if rest.len() > 1 { fail DbError { msg: "usage: casklog DB ${cmd} [PREFIX]" } }
+        let prefix = if rest.len() == 1 { rest[0].clone() } else { "" }
+        let buf = std.bytes.Bytes.new()
+        for k in db.keys(prefix) {
+            if cmd == "list" {
+                buf.push_str(k)
+            } else {
+                buf.push_str(k)
+                buf.push_byte(9)
+                match db.get(k)? { .Some(v) => { buf.push_str(v) }, .None => {} }
+            }
+            buf.push_byte(10)
+        }
+        if !out_bytes(buf) { return 2 }
+        return 0
+    }
+    if cmd == "compact" {
+        need(rest, 0, "compact")?
+        let r = db.compact()?
+        out("compacted: ${r.before_bytes} -> ${r.after_bytes} bytes, removed ${r.removed_records} stale records\n")
+        return 0
+    }
+    if cmd == "stats" {
+        need(rest, 0, "stats")?
+        let s = db.stats()
+        out("keys: ${s.keys}\nrecords: ${s.records}\nstale records: ${s.stale_records}\nfile bytes: ${s.file_bytes}\nlive bytes: ${s.live_bytes}\n")
+        if s.truncated_bytes > 0 { out("truncated tail bytes: ${s.truncated_bytes}\n") }
+        return 0
+    }
+    if cmd == "bench" {
+        if rest.len() > 1 { fail DbError { msg: "usage: casklog DB bench [N]" } }
+        let n: u64 = if rest.len() == 1 { try { std.text.parse_u64(rest[0])? } catch { _ => { fail DbError { msg: "bench: N must be a positive integer" } } } } else { 100000 }
+        if n == 0 { fail DbError { msg: "bench: N must be a positive integer" } }
+        let value = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        let keys = Vec.new<str>()
+        let i: u64 = 0
+        while i < n { keys.push("key:${pad8(i)}"); i += 1 }
+        let t0 = std.sys.Clock.now()
+        for k in keys { db.put(k, value)? }
+        let t1 = std.sys.Clock.now()
+        for k in keys { db.put(k, value)? }
+        let t2 = std.sys.Clock.now()
+        let found: u64 = 0
+        for k in keys { if db.get(k)? is .Some(_) { found += 1 } }
+        let t3 = std.sys.Clock.now()
+        // Deterministic pseudo-random order (xorshift).
+        let state: u64 = 88172645463325252
+        let j: u64 = 0
+        while j < n {
+            state = state ^ (state << 13u64)
+            state = state ^ (state >> 7u64)
+            state = state ^ (state << 17u64)
+            if db.get(keys[state % n])? is .Some(_) { found += 1 }
+            j += 1
+        }
+        let t4 = std.sys.Clock.now()
+        let before = db.stats().file_bytes
+        let r = db.compact()?
+        let t5 = std.sys.Clock.now()
+        check_found(found, n)
+        out("n: ${n}\n")
+        out("put: ${rate(n, t1 - t0)}\n")
+        out("overwrite: ${rate(n, t2 - t1)}\n")
+        out("get sequential: ${rate(n, t3 - t2)}\n")
+        out("get random: ${rate(n, t4 - t3)}\n")
+        out("compact: ${ms(t5 - t4)} ms, ${before} -> ${r.after_bytes} bytes\n")
+        out("sync: ${if db.sync { "on" } else { "off" }}\n")
+        return 0
+    }
+    if cmd == "verify" {
+        need(rest, 0, "verify")?
+        let s = db.stats()
+        out("ok: ${s.records} records, ${s.keys} live keys, ${s.file_bytes} bytes\n")
+        return 0
+    }
+    if cmd == "export" {
+        if rest.len() > 1 { fail DbError { msg: "usage: casklog DB export [FILE]" } }
+        let buf = std.bytes.Bytes.new()
+        for k in db.keys("") {
+            match db.get(k)? {
+                .Some(v) => { buf.push_str(json_line(k, v)) },
+                .None => {},
+            }
+        }
+        if rest.len() == 1 {
+            try { std.sys.Fs.write(rest[0], buf.into_vec())? } catch { std.sys.IoError { .. } => { fail DbError { msg: "cannot write '${rest[0]}'" } } }
+        } else {
+            if !out_bytes(buf) { return 2 }
+        }
+        return 0
+    }
+    if cmd == "import" {
+        if rest.len() > 1 { fail DbError { msg: "usage: casklog DB import [FILE]" } }
+        let text = read_text(if rest.len() == 1 { .Some(rest[0].clone()) } else { .None })?
+        let n: u64 = 0
+        let lineno: u64 = 0
+        for line in text.split("\n") {
+            lineno += 1
+            let t = line.trim()
+            if t.len() == 0 { continue }
+            let v = try { std.json.Value.parse(t)? } catch { std.json.Bad { .. } => { fail DbError { msg: "line ${lineno}: invalid JSON" } } }
+            if !v.is_object() { fail DbError { msg: "line ${lineno}: expected a JSON object" } }
+            let key = match v.get_view("key") { .Some(k) => match k.as_str() { .Some(s) => s.clone(), .None => { fail DbError { msg: "line ${lineno}: \"key\" must be a string" } } }, .None => { fail DbError { msg: "line ${lineno}: missing \"key\"" } } }
+            let value = match v.get_view("value") { .Some(k) => match k.as_str() { .Some(s) => s.clone(), .None => { fail DbError { msg: "line ${lineno}: \"value\" must be a string" } } }, .None => { fail DbError { msg: "line ${lineno}: missing \"value\"" } } }
+            db.put(key, value)?
+            n += 1
+        }
+        out("imported ${n} records\n")
+        return 0
+    }
+    fail DbError { msg: "unknown command '${cmd}'\nTry 'casklog --help'." }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    run(std.os.args())
+}

@@ -1,0 +1,400 @@
+namespace casklog
+
+priv fn truncate_file(path: str, len: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.truncate(fd, len)?
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    st.len
+}
+
+priv fn flip_byte(path: str, at: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(fd)
+    let b = std.sys.Fs.read_exact_at(fd, at, 1)?
+    let v = Vec.new<u8>()
+    v.push_byte(b[0] ^ 0xffu8)
+    let _ = std.sys.Fs.write_at(fd, at, v)?
+}
+
+/// Opens the database, applies ops ("put" with key/value, "del" with key, "compact"), closes it.
+priv fn apply(path: str, ops: Vec<(str, str, str)>) -> () needs { std.sys.Fs } fails { DbError, std.sys.IoError } {
+    let db = Db.open(path)?
+    defer Db.close(db)
+    for op in ops {
+        if op.0 == "put" {
+            db.put(op.1, op.2)?
+        } else if op.0 == "del" {
+            let _ = db.delete(op.1)?
+        } else if op.0 == "compact" {
+            let _ = db.compact()?
+        }
+    }
+}
+
+@derive(Copy)
+pub struct OpenInfo {
+    pub truncated: u64
+    pub keys: u64
+    pub records: u64
+}
+
+/// Opens (running recovery), reads the given keys, and closes.
+priv fn inspect(path: str, keys: Vec<str>) -> (OpenInfo, Vec<Option<str>>) needs { std.sys.Fs } fails { DbError, std.sys.IoError } {
+    let db = Db.open(path)?
+    defer Db.close(db)
+    let vals = Vec.new<Option<str>>()
+    for k in keys { vals.push(db.get(k)?) }
+    let s = db.stats()
+    (OpenInfo { truncated: db.truncated_bytes, keys: s.keys, records: s.records }, vals)
+}
+
+priv fn put3(k: str, v: str) -> (str, str, str) { ("put", k.clone(), v.clone()) }
+priv fn del1(k: str) -> (str, str, str) { ("del", k.clone(), "") }
+
+test "record encoding has a header, lengths and a valid crc" {
+    let r = encode_record(KIND_PUT, "ab", "xyz")
+    assert r.len() == REC_HEADER + 5
+    assert r.byte(4) == KIND_PUT
+    assert r.byte(5) == 2 && r.byte(9) == 3
+    assert std.hash.crc32(r.view_range(4, r.len())) == (r.byte(0).to_u32() | (r.byte(1).to_u32()) << 8u32 | (r.byte(2).to_u32()) << 16u32 | (r.byte(3).to_u32()) << 24u32)
+}
+
+test "put, get, overwrite and missing keys" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let db = Db.open(t.join("test.cask")?)?
+        defer Db.close(db)
+        db.put("name", "alice")?
+        db.put("city", "quito")?
+        assert db.get("name")? == .Some("alice")
+        db.put("name", "bob")?
+        assert db.get("name")? == .Some("bob")
+        assert db.get("missing")? == .None
+        assert db.stats().keys == 2
+        assert db.stats().records == 3
+    }
+}
+
+test "data survives close and reopen" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("a", "1"), put3("b", "2"), put3("a", "3")])?
+        let (info, vals) = inspect(p, ["a", "b"])?
+        assert vals[0] == .Some("3")
+        assert vals[1] == .Some("2")
+        assert info.truncated == 0
+    }
+}
+
+test "delete writes a tombstone that survives reopen" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("a", "1"), put3("b", "2")])?
+        let db = Db.open(p)?
+        defer Db.close(db)
+        assert db.delete("a")?
+        assert !db.delete("a")?
+        assert !db.delete("never")?
+        assert db.get("a")? == .None
+    }
+}
+
+test "deleted keys stay deleted after reopen and can be put again" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("a", "1"), put3("b", "2"), del1("a")])?
+        let (info, vals) = inspect(p, ["a", "b"])?
+        assert vals[0] == .None
+        assert vals[1] == .Some("2")
+        assert info.keys == 1
+        apply(p, [put3("a", "again")])?
+        let (_, vals2) = inspect(p, ["a"])?
+        assert vals2[0] == .Some("again")
+    }
+}
+
+test "keys and prefix scans are sorted" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let db = Db.open(t.join("test.cask")?)?
+        defer Db.close(db)
+        db.put("user:3", "c")?
+        db.put("user:1", "a")?
+        db.put("admin", "x")?
+        db.put("user:2", "b")?
+        db.delete("user:2")?
+        let all = db.keys("")
+        assert all.len() == 3 && all[0] == "admin" && all[1] == "user:1" && all[2] == "user:3"
+        let users = db.keys("user:")
+        assert users.len() == 2 && users[0] == "user:1" && users[1] == "user:3"
+        assert db.keys("zzz").len() == 0
+    }
+}
+
+test "empty keys are rejected" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let db = Db.open(t.join("test.cask")?)?
+        defer Db.close(db)
+        let bad = try { db.put("", "x")?; false } catch { DbError { .. } => true, std.sys.IoError { .. } => false }
+        assert bad
+    }
+}
+
+test "values may be empty, multiline or unicode" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("empty", ""), put3("multi", "line1\nline2"), put3("uni", "canción ñ 日本"), put3("日本", "key")])?
+        let (_, vals) = inspect(p, ["empty", "multi", "uni", "日本"])?
+        assert vals[0] == .Some("")
+        assert vals[1] == .Some("line1\nline2")
+        assert vals[2] == .Some("canción ñ 日本")
+        assert vals[3] == .Some("key")
+    }
+}
+
+test "recovery drops a tail torn in the middle of a record" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("a", "1"), put3("b", "2")])?
+        let good = file_size(p)?
+        apply(p, [put3("c", "3333333333")])?
+        let full = file_size(p)?
+        truncate_file(p, full - 4)?
+        let (info, vals) = inspect(p, ["a", "b", "c"])?
+        assert info.truncated == full - 4 - good
+        assert vals[0] == .Some("1")
+        assert vals[1] == .Some("2")
+        assert vals[2] == .None
+        assert file_size(p)? == good
+        // The log is usable again after recovery.
+        apply(p, [put3("d", "4")])?
+        let (info2, vals2) = inspect(p, ["d", "c"])?
+        assert info2.truncated == 0
+        assert vals2[0] == .Some("4")
+        assert vals2[1] == .None
+    }
+}
+
+test "recovery drops a tail torn inside the record header" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("a", "1")])?
+        let good = file_size(p)?
+        apply(p, [put3("b", "2")])?
+        truncate_file(p, good + 6)?
+        let (info, vals) = inspect(p, ["a", "b"])?
+        assert info.truncated == 6
+        assert vals[0] == .Some("1")
+        assert vals[1] == .None
+        assert file_size(p)? == good
+    }
+}
+
+test "recovery drops a record with a bad checksum and everything after it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("a", "1")])?
+        let good = file_size(p)?
+        apply(p, [put3("b", "2"), put3("c", "3")])?
+        flip_byte(p, good + REC_HEADER + 1)?
+        let (info, vals) = inspect(p, ["a", "b", "c"])?
+        assert info.truncated > 0
+        assert vals[0] == .Some("1")
+        assert vals[1] == .None
+        assert vals[2] == .None
+        assert file_size(p)? == good
+    }
+}
+
+test "recovery drops a torn tombstone, so the key stays present" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("a", "1")])?
+        let good = file_size(p)?
+        apply(p, [del1("a")])?
+        truncate_file(p, good + 3)?
+        let (_, vals) = inspect(p, ["a"])?
+        assert vals[0] == .Some("1")
+        assert file_size(p)? == good
+    }
+}
+
+test "recovery survives a tail of garbage bytes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("a", "1")])?
+        let good = file_size(p)?
+        let fd = std.sys.Fs.open(p, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(fd)
+        let _ = std.sys.Fs.write_at(fd, good, [9u8, 9u8, 9u8, 9u8, 7u8, 255u8, 255u8, 255u8, 255u8, 1u8, 0u8, 0u8, 0u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8])?
+        let (info, vals) = inspect(p, ["a"])?
+        assert info.truncated == 20
+        assert vals[0] == .Some("1")
+        assert file_size(p)? == good
+    }
+}
+
+test "a partially written header is reset on open" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        std.sys.Fs.write(p, [67u8, 83u8, 75u8])?
+        let db = Db.open(p)?
+        defer Db.close(db)
+        db.put("a", "1")?
+        assert db.get("a")? == .Some("1")
+        assert file_size(p)? == HEADER_LEN + REC_HEADER + 2
+    }
+}
+
+test "a file that is not a casklog database is refused" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        std.sys.Fs.write(p, std.bytes.of_str("this is not a database file"))?
+        let refused = try { let d = Db.open(p)?; Db.close(d); false } catch { DbError { msg } => msg.contains("not a casklog database"), std.sys.IoError { .. } => false }
+        assert refused
+    }
+}
+
+test "compaction keeps the newest value of every live key and drops the rest" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        let db = Db.open(p)?
+        defer Db.close(db)
+        let i: u64 = 0
+        while i < 50 {
+            db.put("k$i", "v$i")?
+            i += 1
+        }
+        let i2: u64 = 0
+        while i2 < 50 {
+            db.put("k$i2", "new$i2")?
+            i2 += 1
+        }
+        let i3: u64 = 0
+        while i3 < 10 {
+            assert db.delete("k$i3")?
+            i3 += 1
+        }
+        let before = db.stats()
+        assert before.keys == 40
+        assert before.records == 110
+        let r = db.compact()?
+        assert r.before_bytes == before.file_bytes
+        assert r.after_bytes < r.before_bytes
+        assert r.removed_records == 70
+        let after = db.stats()
+        assert after.keys == 40
+        assert after.records == 40
+        assert after.stale_records == 0
+        assert after.file_bytes == after.live_bytes
+        assert file_size(p)? == r.after_bytes
+        let j: u64 = 0
+        while j < 50 {
+            if j < 10 { assert db.get("k$j")? == .None } else { assert db.get("k$j")? == .Some("new$j") }
+            j += 1
+        }
+        // Writes after compaction append correctly.
+        db.put("after", "ok")?
+        assert db.get("after")? == .Some("ok")
+        assert !std.sys.Fs.exists("$p.compact")?
+    }
+}
+
+test "compacted data survives reopen and compaction is idempotent" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("b", "1"), put3("a", "1"), put3("b", "2"), put3("c", "1"), del1("c"), ("compact", "", "")])?
+        let (info, vals) = inspect(p, ["a", "b", "c"])?
+        assert vals[0] == .Some("1")
+        assert vals[1] == .Some("2")
+        assert vals[2] == .None
+        assert info.records == 2
+        let size = file_size(p)?
+        let db2 = Db.open(p)?
+        defer Db.close(db2)
+        let r = db2.compact()?
+        assert r.before_bytes == size && r.after_bytes == size && r.removed_records == 0
+    }
+}
+
+test "compacting an empty database keeps a valid header" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        let db = Db.open(p)?
+        defer Db.close(db)
+        let r = db.compact()?
+        assert r.after_bytes == HEADER_LEN
+        db.put("x", "y")?
+        assert db.get("x")? == .Some("y")
+    }
+}
+
+test "compaction output is itself recoverable after a torn tail" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        apply(p, [put3("a", "1"), put3("b", "2"), put3("a", "3"), ("compact", "", "")])?
+        let good = file_size(p)?
+        apply(p, [put3("c", "4")])?
+        let full = file_size(p)?
+        truncate_file(p, full - 2)?
+        let (info, vals) = inspect(p, ["a", "b", "c"])?
+        assert info.truncated == full - 2 - good
+        assert vals[0] == .Some("3")
+        assert vals[1] == .Some("2")
+        assert vals[2] == .None
+    }
+}
+
+test "a second opener cannot lock the database" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("casklog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = t.join("test.cask")?
+        let db = Db.open(p)?
+        defer Db.close(db)
+        let locked = try { let d = Db.open(p)?; Db.close(d); false } catch { DbError { msg } => msg.contains("cannot lock"), std.sys.IoError { .. } => false }
+        assert locked
+    }
+}
+
+test "json lines escape keys and values" {
+    assert json_line("a\"b", "x\ny") == "{\"key\":\"a\\\"b\",\"value\":\"x\\ny\"}\n"
+}
